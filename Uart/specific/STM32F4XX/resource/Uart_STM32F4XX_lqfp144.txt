@@ -1,0 +1,8 @@
+#####################  Uart_STM32F4XX_lqfp144 : BEGIN ###################################################################
+
+############################### -Mcl STM32F4- #########################################################
+
+Uart.Interrupt.FunctionISR: Uart_EventTxComplete_cbk, Uart_EventRxComplete_cbk, Uart_EventIdle_cbk, Uart_EventCTS_cbk, Uart_EventParityError_cbk, Uart_EventFramingError_cbk, Uart_EventNoiseDetectError_cbk,Uart_EventOverrunError_cbk
+Uart.Controller.NumberFunctionCallback: 8
+######################  Uart_STM32F4XX_lqfp144 : END  ####################################################################
+
