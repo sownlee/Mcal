@@ -1,1 +1,379 @@
+SWS Dio Driver — Giải thích tường minh + Guideline code + Chia team 4 người
 
+Tôi viết đầy đủ theo đúng thứ tự bạn liệt kê trong quick note, giải thích rõ từng phần. Cuối cùng sẽ lưu thành 1 file guideline để bạn giữ dùng lâu dài.
+
+PHẦN 1 — GIẢI THÍCH TƯỜNG MINH SWS DIO DRIVER
+
+1.1. Dio nằm ở đâu, làm gì, KHÔNG làm gì
+
+Trong kiến trúc phân lớp AUTOSAR, Dio nằm trong MCAL (Microcontroller Abstraction Layer), cùng cấp với Port, Adc, Pwm, Spi... Nó là lớp mỏng nhất có thể — chỉ làm đúng 1 việc: đọc/ghi giá trị digital (0/1) trên các pin đã được cấu hình sẵn.
+
+Điều quan trọng nhất, dễ hiểu sai nhất khi bạn copy từ Port sang: Dio không cấu hình pin. Việc chọn pin là GPIO hay AF (SPI, UART, PWM...), chọn hướng In/Out, chọn pull-up/pull-down, chọn tốc độ, chọn open-drain hay push-pull — tất cả đều là việc của Port. Đây là quy định tường minh trong SWS:
+
+SWS_Dio_00001: "The Dio module shall not provide an interface for initialization of the hardware. The Port Driver performs this."
+SWS_Dio_00061: "The Dio module shall not provide APIs for overall configuration and initialization of the port structure... These actions are done by the PORT Driver Module."
+SWS_Dio_00102: "The Dio module's user shall only use the Dio functions after the Port Driver has been initialized. Otherwise the Dio module will exhibit undefined behavior."
+
+Nói cách khác: Port chạy trước, cấu hình xong, sau đó Dio mới được phép đọc/ghi. Trong code thực tế, không có Dio_Init() làm việc gì với thanh ghi MODER/OTYPER/PUPDR — những thanh ghi đó là "lãnh thổ" của Port. Dio chỉ chạm vào IDR (đọc) và BSRR (ghi).
+
+Đây là lý do vì sao ở bộ code tôi đưa bạn trước đó, Dio_Gpio_Ip_Types.h không có PinConfigType, PinSettingType, danh sách Alternate Function (s_InMode_TIM2_CH1_ETR...) — những thứ đó thuộc về Port, copy sang Dio là sai kiến trúc.
+
+1.2. Ba đối tượng logic mà Dio thao tác
+
+| Đối tượng     | Định nghĩa                                                                                         | SWS           |
+| ------------- | -------------------------------------------------------------------------------------------------- | ------------- |
+| Channel       | 1 pin digital I/O đơn lẻ (ví dụ PC13)                                                              | SWS_Dio_00128 |
+| Port          | Một nhóm channel được gom bởi phần cứng, thường ứng với 1 thanh ghi (ví dụ toàn bộ GPIOC = 16 bit) | SWS_Dio_00053 |
+| Channel Group | Một tập con các bit liền kề trong 1 port (ví dụ bit 2..6 của GPIOC để nối 1 multiplexer)           | SWS_Dio_00056 |
+
+Trên STM32F407, "Port" trong khái niệm AUTOSAR ánh xạ 1-1 với GPIOA..GPIOI (9 port vật lý, mỗi port 16-bit).
+
+1.3. Toàn bộ API — giải thích từng hàm, khi nào dùng
+
+| Hàm                                      | Ý nghĩa                                                  | Đặc điểm cần nhớ                                                                                              | SWS liên quan                      |
+| ---------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| Dio_ReadChannel(ChannelId)               | Đọc mức logic 1 pin                                      | Đọc cả input lẫn output (STM32 IDR phản ánh đúng mức pin thật ngay cả khi pin đang là output)                 | SWS_Dio_00011, 00083               |
+| Dio_WriteChannel(ChannelId, Level)       | Ghi mức logic 1 pin                                      | Nếu pin đang là input thì lệnh này không có tác dụng vật lý, không được phép làm sai lệch kết quả đọc lần sau | SWS_Dio_00006, 00028, 00029, 00079 |
+| Dio_ReadPort(PortId)                     | Đọc nguyên 16-bit của cả port                            | Bit dư ngoài độ rộng port thật phải set về 0                                                                  | SWS_Dio_00013, 00104               |
+| Dio_WritePort(PortId, Level)             | Ghi nguyên port                                          | Các bit đang là input channel không bị ảnh hưởng                                                              | SWS_Dio_00007, 00004, 00035, 00108 |
+| Dio_ReadChannelGroup(GroupPtr)           | Đọc 1 nhóm bit liền kề, dịch phải về LSB                 | Phải mask trước, shift sau                                                                                    | SWS_Dio_00037, 00092, 00093        |
+| Dio_WriteChannelGroup(GroupPtr, Level)   | Ghi 1 nhóm bit liền kề                                   | Shift trái theo offset trước, mask sau; không đụng tới bit ngoài group                                        | SWS_Dio_00039, 00040, 00090, 00091 |
+| Dio_FlipChannel(ChannelId)               | Đảo mức 1 channel (1→0 hoặc 0→1), trả về mức sau khi đảo | API tùy chọn (DioFlipChannelApi)                                                                              | SWS_Dio_00190..00193               |
+| Dio_MaskedWritePort(PortId, Level, Mask) | Ghi có chọn lọc bit theo Mask                            | API tùy chọn (DioMaskedWritePortApi), phải atomic                                                             | SWS_Dio_00200..00204               |
+| Dio_GetVersionInfo(VersionInfo)          | Trả version module                                       | API tùy chọn (DioVersionInfoApi), phải check NULL pointer                                                     | SWS_Dio_00139, 00189               |
+
+Ghi chú quan trọng: tất cả các hàm write đều phải atomic (SWS_Dio_00005 — "Interruptible read-modify-write sequences are not allowed"). Trên STM32, điều này bắt buộc dùng thanh ghi BSRR (Bit Set/Reset Register) — ghi 1 lần duy nhất set các bit cần lên 1 và reset các bit cần xuống 0, không bao giờ dùng kiểu ODR |= mask hay ODR &= ~mask vì đó là read-modify-write 2 bước, có thể bị ngắt (interrupt) giữa chừng gây lỗi.
+
+1.4. Type hệ thống (SWS mục 9.2)
+
+| Type                 | Kiểu nền                                                  | Ý nghĩa                   |
+| -------------------- | --------------------------------------------------------- | ------------------------- |
+| Dio_ChannelType      | uint8                                                     | ID số của 1 pin           |
+| Dio_PortType         | uint8                                                     | ID số của 1 port          |
+| Dio_LevelType        | uint8 (STD_LOW=0, STD_HIGH=1)                             | Mức logic của 1 channel   |
+| Dio_PortLevelType    | uint16 trên STM32 (SWS quy định: rộng bằng port lớn nhất) | Giá trị nguyên port       |
+| Dio_ChannelGroupType | struct {mask, offset, port}                               | Định danh 1 channel group |
+
+1.5. Bảng mã lỗi DET (SWS_Dio_91001)
+
+| Loại lỗi                  | Mã lỗi                         | Giá trị hex |
+| ------------------------- | ------------------------------ | ----------- |
+| ChannelId không hợp lệ    | DIO_E_PARAM_INVALID_CHANNEL_ID | 0x0A        |
+| PortId không hợp lệ       | DIO_E_PARAM_INVALID_PORT_ID    | 0x14        |
+| ChannelGroup không hợp lệ | DIO_E_PARAM_INVALID_GROUP      | 0x1F        |
+| Gọi API với con trỏ NULL  | DIO_E_PARAM_POINTER            | 0x20        |
+
+Nguyên tắc: khi DET bật (DioDevErrorDetect = STD_ON) và phát hiện lỗi, hàm write phải dừng lại, không thực thi lệnh ghi (SWS_Dio_00119); hàm read trả về giá trị mặc định an toàn (thường là STD_LOW/0).
+
+1.6. Các container cấu hình ECUC (SWS mục 11) — đây chính là "node" trong .xdm
+
+Dio (module gốc)
+ └── DioConfig (multiplicity 1)
+      └── DioPort (1..*)              ← 1 container = 1 port vật lý bạn khai báo dùng
+           ├── DioPortId              ← số port (bạn tự quy ước 0=GPIOA..8=GPIOI)
+           ├── DioChannel (0..*)      ← từng pin trong port đó
+           │    └── DioChannelId      ← số pin (theo thang PA_00..PI_15 = 0..143)
+           └── DioChannelGroup (0..*) ← nhóm bit liền kề (nếu cần)
+                ├── DioPortMask
+                └── DioPortOffset
+ └── DioGeneral (multiplicity 1)
+      ├── DioDevErrorDetect       (bật/tắt DET)
+      ├── DioVersionInfoApi       (bật/tắt Dio_GetVersionInfo)
+      ├── DioFlipChannelApi       (bật/tắt Dio_FlipChannel)
+      └── DioMaskedWritePortApi  (bật/tắt Dio_MaskedWritePort)
+
+Đây chính là bảng bạn cần dựng trong .xdm ở EB tresos — mở phần định nghĩa module (Dio.xdm hoặc file định nghĩa ECUC tương ứng) và thêm đúng container/parameter theo cây trên, đúng multiplicity SWS quy định (1, 0.., 1..).
+
+PHẦN 2 — GUIDELINE TỪNG BƯỚC ĐỂ CODE ĐƯỢC (theo đúng luồng quick note của bạn)
+
+Tôi triển khai đúng thứ tự bạn ghi: Req → phân tích → Excel → Xdm → Hardware → Mapping → SWS doc (variant) → Struct → Template code → Mã lỗi/API ID/Type → liệt kê API AUTOSAR → Template test.
+
+Bước 0 — Đọc Requirement AUTOSAR, phân tích, đổ ra Excel
+
+Mục tiêu: tạo ra 1 bảng Excel làm "nguồn sự thật" cho cả team, để không ai code thiếu hoặc code thừa so với SWS.
+
+Cấu trúc cột đề xuất:
+
+| STT | SWS ID        | Nội dung yêu cầu (tóm tắt) | Loại       | File đích     | Người phụ trách | Trạng thái  | Ghi chú   |
+| --- | ------------- | -------------------------- | ---------- | ------------- | --------------- | ----------- | --------- |
+| 1   | SWS_Dio_00133 | API Dio_ReadChannel        | Function   | Dio.c/.h      | ...             | Not started |           |
+| 2   | SWS_Dio_00005 | Ghi/đọc phải atomic        | Constraint | Dio_Gpio_Ip.c | ...             | Done        | Dùng BSRR |
+| 3   | SWS_Dio_91001 | 4 mã lỗi DET               | Error code | Dio.h         | ...             | Done        |           |
+| ... |               |                            |            |               |                 |             |           |
+
+Cách làm nhanh: quét toàn bộ SWS document, mỗi dòng [SWS_Dio_xxxxx] là 1 hàng Excel. Việc này bạn đã gần như làm xong khi tôi trích bảng traceability ở các câu trả lời trước — giờ chỉ cần format lại vào Excel và gán "File đích" + "Người phụ trách".
+
+Output của bước này: 1 file Excel dùng làm checklist chạy suốt dự án, review lại mỗi khi merge code.
+
+Bước 1 — Xdm (EB tresos resource definition): đủ node
+
+Dựa đúng cây container ở Phần 1.6, việc bạn cần làm trong tresos:
+
+
+
+
+
+Mở module definition của Dio (thường trong Dio_ModuleDef.xdm nếu bạn tự viết plugin, hoặc plugin có sẵn nếu dùng vendor MCAL).
+
+
+
+Tạo đủ container theo đúng thứ tự lồng nhau: DioGeneral, DioConfig → DioPort → DioChannel/DioChannelGroup.
+
+
+
+Với mỗi parameter, khai đúng kiểu: DioPortId/DioChannelId là EcucIntegerParamDef có symbolicNameValue = true (để tresos tự sinh macro symbolic name).
+
+
+
+Khai lowerMultiplicity/upperMultiplicity đúng theo bảng SWS (DioPort: 1.., DioChannel/DioChannelGroup: 0..).
+
+Lỗi hay gặp: quên đặt symbolicNameValue = true → tresos không tự sinh được macro DioConf_DioChannel_xxx, bạn sẽ phải tự gõ số ID tay, rất dễ sai và khó bảo trì.
+
+Bước 2 — Hardware: liệt kê chức năng chip có gì
+
+Với STM32F407 (theo RM0090 — reference manual), mỗi GPIO port có 8 thanh ghi:
+
+| Thanh ghi | Offset    | Chức năng                                                      | Dio có dùng không                      |
+| --------- | --------- | -------------------------------------------------------------- | -------------------------------------- |
+| MODER     | 0x00      | Chọn mode pin (input/output/AF/analog)                         | ❌ (việc của Port)                      |
+| OTYPER    | 0x04      | Push-pull / open-drain                                         | ❌ (việc của Port)                      |
+| OSPEEDR   | 0x08      | Tốc độ slew rate                                               | ❌ (việc của Port)                      |
+| PUPDR     | 0x0C      | Pull-up/pull-down                                              | ❌ (việc của Port)                      |
+| IDR       | 0x10      | Input Data Register — đọc mức pin thật                         | ✅ dùng cho mọi hàm Read                |
+| ODR       | 0x14      | Output Data Register (đọc lại được, nhưng không ghi trực tiếp) | ❌ không ghi, chỉ đọc-tham khảo nếu cần |
+| BSRR      | 0x18      | Bit Set/Reset — ghi atomic, 32-bit (16-bit set + 16-bit reset) | ✅ dùng cho mọi hàm Write               |
+| LCKR      | 0x1C      | Khóa cấu hình                                                  | ❌ (việc của Port)                      |
+| AFRL/AFRH | 0x20/0x24 | Chọn Alternate Function                                        | ❌ (việc của Port)                      |
+
+Kết luận bước này: Dio chỉ cần 2 thanh ghi — IDR để đọc, BSRR để ghi. Đây là lý do struct Dio_Gpio_Ip_GpioRegType tôi thiết kế trước đó giữ nguyên layout đầy đủ 9 thanh ghi (để đúng offset bộ nhớ thật của phần cứng — bắt buộc để con trỏ trỏ đúng chỗ) nhưng code chỉ động tới .IDR và .BSRR.
+
+Bước 3 — Mapping: ECUC parameter ↔ thanh ghi vật lý
+
+Đây là bảng bạn PHẢI làm thủ công trước khi viết code, dùng để review chéo (rất dễ sai nếu nhảy thẳng vào code):
+
+| DioPortId (.xdm) | GPIOx vật lý | Base address |
+| ---------------- | ------------ | ------------ |
+| 0                | GPIOA        | 0x40020000   |
+| 1                | GPIOB        | 0x40020400   |
+| 2                | GPIOC        | 0x40020800   |
+| ...              | ...          | ...          |
+| 8                | GPIOI        | 0x40022000   |
+
+| DioChannelId (.xdm) | Pin vật lý | Port index | Bit position |
+| ------------------- | ---------- | ---------- | ------------ |
+| 0                   | PA_00      | 0 (GPIOA)  | 0            |
+| 13                  | PA_13      | 0 (GPIOA)  | 13           |
+| 45                  | PC_13      | 2 (GPIOC)  | 13           |
+| ...                 | ...        | ...        | ...          |
+
+Công thức: PortIndex = ChannelId / 16, BitPosition = ChannelId % 16 — đây chính xác là công thức tôi đã dùng trong template Dio_Gpio_Ip_Cfg.c (biến $BitPos = $ChIdVal mod 16).
+
+Output bước này: bảng mapping đầy đủ, review được bởi cả team trước khi merge — tránh trường hợp bấm nhầm DioPortId không khớp DioChannelId (ví dụ khai channel 45 = PC_13 nhưng lại gán vào DioPort có DioPortId=1 = GPIOB → sai hoàn toàn, chip sẽ toggle nhầm chân).
+
+Bước 4 — SWS doc: xác định Variant Support
+
+AUTOSAR cho phép 3 kiểu cấu hình:
+
+| Variant     | Khi nào giá trị được "chốt cứng"                              | Ưu điểm                                                                   | Nhược điểm                           |
+| ----------- | ------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------ |
+| Pre-Compile | Lúc biên dịch (giá trị là #define, macro)                     | Nhanh nhất, ít RAM/ROM nhất, dễ debug (giá trị nhìn thấy ngay trong code) | Đổi cấu hình phải build lại          |
+| Link-Time   | Lúc link                                                      | Đổi cấu hình không cần compile lại toàn bộ                                | Phức tạp hơn                         |
+| Post-Build  | Lúc chạy (đọc từ vùng nhớ riêng, load được nhiều bộ cấu hình) | Linh hoạt nhất, 1 file .bin chạy nhiều biến thể ECU                       | Tốn RAM/ROM, chậm hơn, phức tạp nhất |
+
+Theo quyết định đã ghi nhận trước đó của dự án: dùng Pre-Compile — hợp lý vì dự án học tập/1 board cố định (STM32F407), không cần đổi cấu hình runtime, và đơn giản hóa việc debug + giảm rủi ro khi mới làm quen AUTOSAR.
+
+Trong .xdm, việc này thể hiện qua:
+
+#define DIO_PRECOMPILE_SUPPORT (STD_ON)
+
+(đã có sẵn trong Dio_Cfg.h tôi đưa bạn, tự động bật khi IMPLEMENTATION_CONFIG_VARIANT='VariantPreCompile').
+
+Bước 5 — Struct/Variable, đặt trong IP layer
+
+Nguyên tắc: struct luôn đặt càng gần phần cứng càng tốt, tức là ở IP layer (Dio_Gpio_Ip_Types.h), không đặt ở High layer (Dio_Types.h) — vì High layer phải giữ đúng type chuẩn AUTOSAR (Dio_ChannelType, Dio_PortType...) để tương thích SWS, không được lẫn chi tiết STM32 vào đó.
+
+2 struct cốt lõi (đã trình bày ở bộ code trước):
+
+c
+
+/* Trong Dio_Gpio_Ip_Types.h */
+typedef struct {
+    volatile uint32 MODER, OTYPER, OSPEEDR, PUPDR, IDR, ODR, BSRR, LCKR, AFR[2];
+} Dio_Gpio_Ip_GpioRegType;           /* Layout thật của 1 khối GPIO trên STM32F4xx */
+
+typedef struct {
+    Dio_Gpio_Ip_GpioRegType *GpioBaseAddr_ptr;
+    uint16 BitMask_u16;
+    uint8  PortIdx_u8;
+} Dio_Gpio_Ip_ChannelConfigType;     /* 1 channel -> biết đúng port + đúng bit */
+
+typedef struct {
+    Dio_Gpio_Ip_GpioRegType *GpioBaseAddr_ptr;
+    uint16 PortWidthMask_u16;
+} Dio_Gpio_Ip_PortConfigType;        /* 1 port -> biết đúng địa chỉ + độ rộng hợp lệ */
+
+Bước 6 — Viết template code lấy data từ .xdm, "rải" vào struct
+
+Đây là bước dùng ngôn ngữ template của EB tresos ([!CODE!], [!LOOP!], [!SELECT!], [!VAR!], [!IF!]) để sinh mã C từ dữ liệu người dùng nhập trong tresos GUI.
+
+Cấu trúc chuẩn của 1 vòng lặp "rải data":
+
+[!LOOP "DioConfig/DioPort/*"!][!//                          ← duyệt qua từng container DioPort
+    [!VAR "DioPortIdVal" = "num:i(node:value(./DioPortId))"!][!//   ← lấy giá trị parameter
+    [!LOOP "DioChannel/*"!][!//                              ← duyệt tiếp từng DioChannel con
+        [!VAR "ChIdVal" = "num:i(node:value(./DioChannelId))"!][!//
+        [!VAR "BitPos"  = "num:i($ChIdVal mod 16)"!][!//      ← tính toán ngay trong template
+[!CODE!]
+    { DIO_GPIO_IP_GPIO[!"...letter..."!]_BASE, (uint16)(1U << [!"$BitPos"!]U), (uint8)[!"$DioPortIdVal"!]U },
+[!ENDCODE!][!//
+    [!ENDLOOP!][!//
+[!ENDLOOP!][!//
+
+Bốn quy tắc bất di bất dịch khi viết loại template này (rút ra từ các lỗi tôi đã tự mắc và tự sửa khi làm mẫu cho bạn):
+
+
+
+
+
+Không được đọc giá trị của 1 biến const global khác để khởi tạo 1 biến const global khác trong C — đây không phải hằng biên dịch hợp lệ, trình biên dịch sẽ báo initializer element is not constant. Muốn "tính toán chéo" giữa 2 bảng, phải làm ngay trong template (lúc generate), không được làm ở runtime C.
+
+
+
+Luôn dùng num:i() khi lấy giá trị số từ .xdm, tránh so sánh/tính toán trực tiếp trên string.
+
+
+
+Không bao giờ copy tay danh sách lặp lại nhiều (như 144 pin ID) — dùng vòng lặp hoặc script sinh, tránh lỗi trùng ID (bài học từ chính lỗi có sẵn trong Port_Gpio_Ip_Cfg.h dòng 472 mà bạn upload: PG_11 và PH_11 đều bị gán giá trị 124).
+
+
+
+Mỗi hàm ghi ở IP layer phải dùng BSRR, không bao giờ ODR |= / ODR &=~ — đảm bảo SWS_Dio_00005.
+
+Bước 7 — Mã lỗi, API ID, Type define
+
+Bảng Service ID (SID) — dùng để báo lỗi DET biết chính xác API nào gây lỗi:
+
+| API                   | Service ID (hex) |
+| --------------------- | ---------------- |
+| Dio_ReadChannel       | 0x00             |
+| Dio_WriteChannel      | 0x01             |
+| Dio_ReadPort          | 0x02             |
+| Dio_WritePort         | 0x03             |
+| Dio_ReadChannelGroup  | 0x04             |
+| Dio_WriteChannelGroup | 0x05             |
+| Dio_FlipChannel       | 0x11             |
+| Dio_GetVersionInfo    | 0x12             |
+| Dio_MaskedWritePort   | 0x13             |
+
+(Đây đúng là các giá trị đã định nghĩa sẵn trong Dio.h tôi đưa bạn — DIO_SID_....)
+
+Nguyên tắc gọi DET: luôn truyền đủ 4 tham số Det_ReportError(ModuleId, InstanceId, ServiceId, ErrorId) — thiếu 1 trong 4 là sai chuẩn AUTOSAR, review code sẽ bị reject.
+
+Bước 8 — Liệt kê AUTOSAR có func nào → define ra
+
+Đây là checklist cuối cùng trước khi code Dio.h — đối chiếu với Phần 1.3 ở trên, đảm bảo file .h khai đủ 9 hàm (5 bắt buộc + 4 tùy chọn qua #if).
+
+Bước 9 — Tạo template test (theo mẫu AAA: Arrange – Act – Assert)
+
+c
+
+/* Test: Dio_WriteChannel phải set đúng bit qua BSRR, không ảnh hưởng bit khác */
+void test_Dio_WriteChannel_SetsCorrectBit_STD_HIGH(void)
+{
+    /* Arrange */
+    Dio_ChannelType channel = DioConf_DioChannel_LED1; /* ví dụ PC13 = channel 45 */
+    Dio_Gpio_Ip_GpioRegType mockGpioC = {0};            /* thanh ghi giả lập, khởi tạo 0 */
+    /* (inject mockGpioC vào Dio_Gpio_Ip_PortConfig[2] qua stub/mock nếu dùng framework như Unity+CMock) */
+
+    /* Act */
+    Dio_WriteChannel(channel, STD_HIGH);
+
+    /* Assert */
+    TEST_ASSERT_EQUAL_UINT32((1U << 13), mockGpioC.BSRR);  /* đúng SWS_Dio_00006 */
+    TEST_ASSERT_NOT_EQUAL(0, mockGpioC.BSRR & ~(1U<<13));  /* không set nhầm bit khác - nếu != 0 nghĩa là sai */
+}
+
+Checklist test tối thiểu, map trực tiếp theo SWS (dùng đúng bảng Excel ở Bước 0 để đối chiếu, không sót requirement):
+
+| Test case                                                              | SWS phủ              |
+| ---------------------------------------------------------------------- | -------------------- |
+| WriteChannel set đúng bit, giữ nguyên bit khác trong cùng port         | SWS_Dio_00006, 00005 |
+| WriteChannel trên input channel không ảnh hưởng vật lý                 | SWS_Dio_00029, 00079 |
+| ReadChannel trả đúng STD_HIGH/STD_LOW                                  | SWS_Dio_00011        |
+| WritePort không đụng input channel                                     | SWS_Dio_00004, 00035 |
+| ReadChannelGroup mask+shift đúng                                       | SWS_Dio_00092, 00093 |
+| WriteChannelGroup không đụng bit ngoài group                           | SWS_Dio_00040        |
+| Gọi API với ChannelId sai → báo đúng DET code, không ghi               | SWS_Dio_00074, 00119 |
+| GetVersionInfo với NULL pointer → báo DIO_E_PARAM_POINTER, không crash | SWS_Dio_00189        |
+| FlipChannel trả đúng giá trị sau khi đảo                               | SWS_Dio_00191        |
+| MaskedWritePort chỉ đụng bit trong Mask                                | SWS_Dio_00202, 00203 |
+
+PHẦN 3 — CHIA TEAM 4 NGƯỜI CÙNG CODE 1 MODULE
+
+3.1. Nguyên tắc chia — KHÔNG chia theo file ngẫu nhiên
+
+Sai lầm phổ biến: chia đều số file cho 4 người (mỗi người ~3 file) — dẫn đến việc ai cũng phải chờ người khác chốt struct trước mới code được, dễ đụng độ merge, review khó vì không ai hiểu hết ngữ cảnh.
+
+Cách đúng: chia theo layer kiến trúc, vì các layer có quan hệ phụ thuộc một chiều rõ ràng:
+
+Types (struct/type) → IP layer (đọc/ghi thanh ghi) → Cfg layer (data mapping) → High-level API → Test
+        ↑                                                                              ↑
+   Phải chốt TRƯỚC TIÊN                                                    Chạy SONG SONG suốt,
+   (là "hợp đồng interface"                                                không chờ ai
+    cho cả team dùng chung)
+
+3.2. Phân vai cụ thể
+
+| #       | Vai trò                      | File phụ trách                                                                                           | Đầu vào cần có trước                                                                                     | Kỹ năng cần                                                             |
+| ------- | ---------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Người 1 | Config & Interface Architect | .xdm (định nghĩa ECUC), Dio_Types.h, Dio_Gpio_Ip_Types.h, Dio_Cfg.h (khung, chưa cần data thật)          | Bảng Excel requirement (Bước 0)                                                                          | Hiểu SWS type system sâu nhất, làm việc với tresos GUI                  |
+| Người 2 | IP / Register Engineer       | Dio_Gpio_Ip.c/.h, Dio_Gpio_Ip_Cfg.c (mapping thật GPIOx)                                                 | Struct từ Người 1 (Bước 5) + bảng mapping (Bước 3)                                                       | Đọc datasheet/reference manual chip tốt, cẩn thận với địa chỉ thanh ghi |
+| Người 3 | High-level API Engineer      | Dio.c/.h                                                                                                 | Prototype hàm IP layer từ Người 2 (có thể dùng stub/mock để bắt đầu sớm, không cần chờ Người 2 xong hẳn) | Nắm chắc SWS API behavior (validate, DET, error handling)               |
+| Người 4 | Integration & Test Engineer  | Test template (AAA), review .mak/plugin.xml, chạy generate thử trên tresos, đối chiếu Excel traceability | Cần bản build sớm nhất có thể từ 3 người kia (dù chưa hoàn chỉnh)                                        | Kỷ luật, tỉ mỉ, biết đọc log lỗi generator                              |
+
+3.3. Vì sao chia thế này chạy song song được (không bị nghẽn cổ chai)
+
+Chìa khóa: Người 1 chỉ cần chốt xong "hợp đồng interface" (struct + prototype) trong 1-2 ngày đầu, không cần code implementation đầy đủ. Sau khi Người 1 publish file .h (chỉ có khai báo, chưa có thân hàm), 3 người còn lại làm song song:
+
+
+
+
+
+Người 2 code implementation thật của Dio_Gpio_Ip.c dựa trên đúng chữ ký hàm đã chốt.
+
+
+
+Người 3 code Dio.c gọi xuống các hàm của Người 2 — nếu Người 2 chưa xong, Người 3 tự viết bản stub tạm (ví dụ Dio_Gpio_Ip_ReadChannel trả cứng STD_LOW) để không bị block, rồi link lại bản thật của Người 2 sau.
+
+
+
+Người 4 viết sẵn test case dựa trên bảng Excel (Bước 0 → Bước 9), chạy test với bản stub trước, thay bằng bản thật khi Người 2 và 3 merge xong.
+
+Đây chính là kiểu làm việc "interface-first" (hoặc "contract-first") — rất phổ biến trong phát triển driver nhúng theo nhóm, giảm tối đa việc chờ đợi lẫn nhau.
+
+3.4. Thứ tự merge code (tránh conflict)
+
+Ngày 1-2:  Người 1 merge trước  (Types.h, Cfg.h khung, .xdm)
+Ngày 2-4:  Người 2 + Người 3 code song song, merge riêng nhánh, 
+           review chéo nhau (Người 2 review Người 3 và ngược lại 
+           để hiểu toàn bộ luồng data)
+Ngày 3-5:  Người 4 viết test song song từ ngày 2, chạy thử liên tục 
+           mỗi khi Người 2/3 push code lên nhánh dev
+Ngày 5-6:  Người 4 tổng hợp, review lại bảng Excel — đánh dấu 
+           SWS ID nào Done/Chưa Done, báo cáo cả team
+
+3.5. Quy tắc review chéo bắt buộc
+
+Vì cả 4 người cùng 1 module, rủi ro lớn nhất là hiểu sai ranh giới layer (ví dụ Người 3 lỡ tay đọc trực tiếp thanh ghi trong Dio.c thay vì gọi qua Người 2). Quy tắc:
+
+
+
+
+
+Dio.c (Người 3) không được include trực tiếp stm32f4xx.h hay bất kỳ header CMSIS nào — chỉ được gọi qua Dio_Gpio_Ip.h.
+
+
+
+Dio_Gpio_Ip.c (Người 2) không được đọc/ghi bất kỳ thanh ghi nào ngoài IDR/BSRR — nếu thấy cần đụng tới MODER/PUPDR... nghĩa là đang làm sai việc của Port, phải dừng và hỏi lại cả team.
+
+Bạn muốn tôi tạo file guideline này ở dạng Markdown để lưu lại trong project (giữ làm tài liệu tham chiếu suốt quá trình code), hay bạn cần tôi triển khai tiếp phần Excel mẫu (file .xlsx thật, điền sẵn các dòng SWS_Dio_xxxxx) để cả team dùng ngay? 
